@@ -11,7 +11,7 @@
 
   ```
   UkeLastLog: userdata log transport attached
-  UkeLastLog: userdata log window at lba 61941755, 8192 blocks
+  UkeLastLog: local 8+128 userdata log window at lba 30701563, 8192 blocks
   ```
 
   第一行表示控制器接管成功（映射 0x1d84000 与 apps SMMU、停掉固件请求队列、给 stream 0x60 配 SMMU、NOP OUT 通过），第二行的 lba 是**绝对** LBA，必须等于下面第 3 步 `dd` 读的那个窗口（`skip` 加上分区首块）。窗口几何来自 `board.toml [payload] kernel_args` 的 `uke-log-first=2961408` / `uke-log-last=61949946`（userdata 绝对首/末块），不是内核自己找的。
@@ -41,7 +41,7 @@
    sleep 10; adb kill-server; adb start-server; adb devices -l
    ```
 
-3. 按 live GPT 计算窗口偏移。不要用 board.toml 的 `last_lba`：实际分区比它大 7168 个 4K 块。
+3. 按 live GPT 计算窗口偏移。本地 8+128 例值见下文；其他设备必须重新核对 GPT。
 
    > **写入窗口（清零/回写）时 `dd` 的跳过参数必须用 `seek=`**（作用于输出）；`skip=` 只作用于
    > 输入（读取时才用），用错会把数据写到分区头部。任何块设备写操作先单块读回验证再放量。
@@ -55,7 +55,7 @@
    adb pull /tmp/ukelog.bin /home/tonghua/Code/mcOS/work/tmp/ukelog-new.bin
    ```
 
-   本机当前值：`size=471908312`（512 B 扇区）→ `skip=58980347`，窗口绝对 LBA 61941755。
+   本机 8+128 示例：TWRP 只读检查的 sysfs size=221986776（512 B 扇区），对应 27,748,347 个 4096 B 块；末尾 8192 个 LBA 的读取偏移为 skip=27740155，窗口绝对 LBA=30,701,563。仅供此台设备参考。
 
 4. 解码（在 `UniXNU-uke` 仓库）：
 

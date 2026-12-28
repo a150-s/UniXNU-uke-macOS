@@ -1,5 +1,12 @@
 # UniXNU-uke-macOS（小米平板 7 / POCO Pad X1 · `uke`, SM7675）
 
+# 本地限定适配（不是官方发布）
+ 
+> 该副本只把 Xiaomi Pad 7 8+128 的 userdata GPT 边界、87 GiB Data 配置、可选新种子默认值和日志示例改为本机参数。它没有生成 XNU、UEFI 或任何可刷镜像；未做本机编译或实机启动验证。用户现有 87 GiB Data generation=2 必须保留，本方案不初始化、不格式化、不刷入。
+>
+> 上游的 16K 硬件实测是作者对其测试配置的声明；不等于本地这个 128 GB 工作树已经通过验证。官方公开默认值为 225 GiB userdata / 192 GiB Data；不要把那份预设直接用于这台 128 GB 设备。上次实际启动的 ad-hoc 签名拒绝也尚未验证解决。
+ 
+
 > **当前主推版本：原生 16 KiB 页内核（2026-12-28）** —— 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 在 **Xiaomi Pad 7 / POCO Pad X1（`uke`，骁龙 7+ Gen 3 / SM7675，Adreno 732，支持 8 GB & 12 GB 内存版本）** 上通过 UEFI **裸机原生运行 macOS 27.3（`26C5035r`）**。**非模拟器、非远程桌面**，全部主力特性与性能突破均基于 **原生 16 KiB ARM64 页（`hw.pagesize = 16384`）**。
 >
 > 配套图形化更新器：[**UniXNU-Updater**](https://github.com/TongHuaQWQ/UniXNU-Updater)（免费开源，支持 8G/12G 自动识别、个人 Fork 云构建与历史回退）｜AI 助手必读指南：[**AGENTS.md**](AGENTS.md)

@@ -36,8 +36,11 @@ ROOT = Path(__file__).resolve().parents[1]
 VOLUMES = ROOT / '.cache/firmware/target-volumes'
 OUT = ROOT / 'build/userdata-root'
 MIB = 1024 * 1024
-# LUN 0 GPT entry "userdata", read from the uke tablet: LBAs 0x2d3000..0x3b147fa.
-USERDATA_BYTES = (0x3b147fa - 0x2d3000 + 1) * 4096
+# LUN 0 GPT entry on the local Xiaomi Pad 7 8+128 (confirmed read-only).
+USERDATA_FIRST_LBA = 0x2d3000
+USERDATA_LAST_LBA = 0x1d497fa  # inclusive
+USERDATA_LBA_BYTES = 4096
+USERDATA_BYTES = (USERDATA_LAST_LBA - USERDATA_FIRST_LBA + 1) * USERDATA_LBA_BYTES
 WINDOWS = (('OS', '044-76040-038.dmg'), ('SystemOS', '044-76034-038.dmg'))
 CHUNK = 8 * MIB
 

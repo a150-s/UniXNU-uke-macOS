@@ -1,0 +1,12 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -465,7 +465,8 @@
+       }
+     }
+ 
+-    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
++    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
++        (Key.ScanCode == SCAN_SUSPEND)) {
+       if (Items > 0) {
+         if (Shown + 1 == Items) {
+           return FALSE;

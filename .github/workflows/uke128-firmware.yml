@@ -2,7 +2,7 @@ name: build-uke128-uefi-linux
 
 on:
   push:
-    branches: [uke128-uefi-16k]
+    branches: [uke128-uefi-16k, uke128-confirm-power]
     paths: ['.github/workflows/uke128-firmware.yml', 'scripts/uke128-firmware/**']
 
 permissions:

@@ -23,6 +23,8 @@ PINS = {
     "DarwinBoot": "510e17dcaa750896677a03cbc8eea9a2cdc3616c",
 }
 MU = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+MENU = "package/UniXNUPkg/Library/UniXNULib/Menu.c"
+MENU_ORIGINAL = "55584eaae32fab3c25afe390c785310f7769512a17d5b84c7b7be43d3d50ec5b"
 PKG = "Platforms/Xiaomi/ukePkg"
 EXPECTED = {
     "Drivers/UkeUsbLogDxe/UkeUsbLogDxe.c": "9be292cb00a2e407afc6c0df7ea0ae877df8d59f10069ce35afd510b5d611f2b",
@@ -33,6 +35,7 @@ EXPECTED = {
 }
 LOADER = "DarwinBootPkg/Driver/DarwinBoot.c"
 LOADER_HASH = "20a07927b93a5da923aee0557fa02232e479c96ca18c82f27272979ae2f182ea"
+MENU_PATCHED = "a03d0c852dd0b0ef9f5fa24b2f35433396205f226a3bd201a14e0a7680f0efcb"
 
 
 def require(ok, reason):
@@ -134,6 +137,13 @@ def build(ctx, core, uefi, loader, rev):
     mu = next(s for s in sources if s["name"] == "edk2")
     require(mu["commit"] == MU, "unexpected Mu feed")
     nested = init(edk2, mu["submodules"])
+    menu = core / MENU
+    require(digest(menu.read_bytes()) == MENU_ORIGINAL, "unexpected UniXNU menu source")
+    menu_patch = PATCH / "confirm-power-scan-suspend.patch"
+    git(core, "apply", "--check", menu_patch)
+    git(core, "apply", menu_patch)
+    menu_sha256 = digest(menu.read_bytes())
+    require(menu_sha256 == MENU_PATCHED, "Power-key confirmation patch")
     prepare(uefi, loader)
     for sub in ("drivers", "scripts", "build/uke"):
         (ctx.tree / sub).mkdir(parents=True, exist_ok=True)
@@ -151,6 +161,8 @@ def build(ctx, core, uefi, loader, rev):
     shutil.copyfile(fd, out / "SILICIUM_UEFI.fd")
     info = dict(device=rev, sources=PINS, submodules=subs, mu_submodules=nested, board_check=check,
                 defines=ctx.board["firmware"]["defines"], patched=EXPECTED, loader=LOADER_HASH,
+                confirmation_fix=dict(source=MENU, original_sha256=MENU_ORIGINAL,
+                                      fixed_sha256=menu_sha256, patch_sha256=digest(menu_patch.read_bytes())),
                 fd_sha256=digest(fd.read_bytes()), hardware_tested=False, contains_os=False)
     (out / "firmware.json").write_text(json.dumps(info, indent=2) + "\n")
     save_checksums(out)

@@ -1,0 +1,92 @@
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeUsbLogDxe/UkeUsbLogDxe.c b/Platforms/Xiaomi/ukePkg/Drivers/UkeUsbLogDxe/UkeUsbLogDxe.c
+--- a/Platforms/Xiaomi/ukePkg/Drivers/UkeUsbLogDxe/UkeUsbLogDxe.c
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeUsbLogDxe/UkeUsbLogDxe.c
+@@ -383,6 +383,35 @@
+   Log ("ramoops: written back");
+ }
+ 
++// Read only the always-on GCC window until the USB path is accessible.
++// Sample again at ExitBootServices: ReadyToBoot state is not a lease.
++// Only the first three CBCRs are required for eUSB2. Also check both AXI
++// branches used by the DWC3 wrapper. Do not change clock or reset state.
++STATIC
++BOOLEAN
++UkeUsbPathReady (
++  VOID
++  )
++{
++  UINTN  Index;
++
++  if (((MmioRead32 (UKE_QUD_GCC_BASE + UKE_QUD_GCC_CFG_GDSCR) &
++        UKE_QUD_CFG_GDSCR_POWER_UP_COMPLETE) == 0) ||
++      ((MmioRead32 (UKE_QUD_GCC_BASE + UKE_QUD_GCC_BCR) & 1U) != 0)) {
++    return FALSE;
++  }
++
++  for (Index = 0; Index < UKE_QUD_CBCR_REQUIRED; Index++) {
++    if ((MmioRead32 (UKE_QUD_GCC_BASE + mQudCbcrOffset[Index]) & UKE_QUD_CBCR_CLK_OFF) != 0) {
++      return FALSE;
++    }
++  }
++
++  return (BOOLEAN)(((MmioRead32 (UKE_QUD_GCC_BASE + UKE_QUD_GCC_CBCR_AXI_CFG_NOC) |
++                     MmioRead32 (UKE_QUD_GCC_BASE + UKE_QUD_GCC_CBCR_AXI_AGGRE)) &
++                    UKE_QUD_CBCR_CLK_OFF) == 0);
++}
++
+ /**
+   Read-only snapshot of the USB30 wrapper and the eUSB2 PHY this firmware is
+   about to hand to the kernel.
+@@ -418,7 +447,7 @@
+     +0x64 HS_PHY_CTRL2  USB2_SUSPEND_N_SEL=0 (VBUS_DET_EXT_SEL set by the sequence)
+     +0x94 CFG0          CMN_CTRL_OVERRIDE_EN (expected 0)
+ 
+-  Nothing is written here; a read cannot wedge the block.
++  Even a diagnostic read can hang if the peripheral domain is off.
+ **/
+ STATIC
+ VOID
+@@ -466,6 +495,11 @@
+        (UINTN)((Cbcr[3] & UKE_QUD_CBCR_CLK_OFF) ? 1 : 0),
+        (UINTN)((Cbcr[4] & UKE_QUD_CBCR_CLK_OFF) ? 1 : 0)
+        );
++
++  if (!UkeUsbPathReady ()) {
++    Log ("UKE-USBST: USB domain unavailable; skipping peripheral snapshot");
++    return;
++  }
+ 
+   Ctrl0     = MmioRead32 (UKE_QUD_PHY_BASE + UKE_QUD_PHY_UTMI_CTRL0);
+   Ctrl5     = MmioRead32 (UKE_QUD_PHY_BASE + UKE_QUD_PHY_UTMI_CTRL5);
+@@ -821,14 +855,12 @@
+          (UINTN)UKE_QUD_CBCR_REQUIRED
+          );
+ 
+-    //
+-    // Still worth a look when the power is on but a clock is gated: the core is
+-    // readable then, and a silent GSNPSID answers "wrong base address" instead of
+-    // "no power".
+-    //
+-    if (!Powered || ((Bcr & 1U) != 0)) {
+-      return;
+-    }
++    return;
++  }
++
++  if (!UkeUsbPathReady ()) {
++    Log ("UKE-QUD: USB path unavailable; skipping DWC3 probe");
++    return;
+   }
+ 
+   Gsnpsid = MmioRead32 (UKE_QUD_DWC3_BASE + UKE_QUD_DWC3_GSNPSID);
+@@ -887,6 +919,10 @@
+   )
+ {
+   UINT32  Dctl;
++
++  if (!UkeUsbPathReady ()) {
++    return;
++  }
+ 
+   Dctl = MmioRead32 (UKE_QUD_DWC3_BASE + UKE_QUD_DWC3_DCTL);
+   if ((Dctl & UKE_QUD_DCTL_RUN_STOP) != 0) {

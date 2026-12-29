@@ -1,0 +1,59 @@
+diff --git a/Platforms/Xiaomi/ukePkg/Include/RAW.inc b/Platforms/Xiaomi/ukePkg/Include/RAW.inc
+--- a/Platforms/Xiaomi/ukePkg/Include/RAW.inc
++++ b/Platforms/Xiaomi/ukePkg/Include/RAW.inc
+@@ -1,8 +1,10 @@
+ // Board raw files must come from uke firmware, not QRD8550.
++!if $(UKE_VENDOR_HW) == 1
+   FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
+     SECTION UI = "SecParti.cfg"
+     SECTION RAW = Binaries/uke/RawFiles/SecParti.cfg
+   }
++!endif
+ 
+ !if $(USE_CUSTOM_DISPLAY_DRIVER) == 1
+   # The panel of this board is O82 "42 02 0b", a dual-DSI video-mode panel at 3200x2136 -- not N81A,
+diff --git a/Platforms/Xiaomi/ukePkg/uke.dsc b/Platforms/Xiaomi/ukePkg/uke.dsc
+--- a/Platforms/Xiaomi/ukePkg/uke.dsc
++++ b/Platforms/Xiaomi/ukePkg/uke.dsc
+@@ -67,7 +67,7 @@
+   # forever.  It is separate from UKE_VENDOR_HW on purpose: its DEPEX needs SMEM,
+   # PlatformInfo, PMIC (PmicDxe) and TLMM only, none of the charger/PmicGlink fleet that
+   # black-screens this board.
+-  UKE_VENDOR_BUTTONS             = 1
++  UKE_VENDOR_BUTTONS             = 0
+ 
+   # The board's own key driver: UkeButtonsDxe (ukePkg/Drivers/UkeButtonsDxe) publishes
+   # EFI_SIMPLE_TEXT_INPUT_PROTOCOL and EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL on the keypad vendor
+@@ -316,6 +316,8 @@
+   # Memory Libraries
+   #
+   MemoryMapLib|ukePkg/Library/MemoryMapLib/MemoryMapLib.inf
++  # No vendor DXE fleet: publish the FV without probing the XBL scheduler.
++  PlatformPeiLib|SiliciumNullPkg/Library/PlatformPeiLibNull/PlatformPeiLibNull.inf
+ 
+   #
+   # QCOM Libraries
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c b/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c
+--- a/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c
+@@ -180,6 +180,8 @@
+ #define UKE_GCC_BCR       0x39000
+ #define UKE_GCC_GDSCR     0x39004
+ #define UKE_GCC_CFG_GDSCR 0x39008
++#define UKE_GCC_AXI_CFG   0x39088
++#define UKE_GCC_AXI_AGG   0x3908C
+ 
+ STATIC CONST UINT32  mGccCbcr[5] = { 0x39018, 0x39024, 0x39028, 0x39060, 0x39064 };
+ 
+@@ -224,7 +226,10 @@
+     Running
+     ));
+ 
+-  if (((CfgGdscr & (1U << 16)) == 0) || ((Bcr & 1U) != 0) || (Running < 3)) {
++  // Match the USB handoff guard: both bus clocks must also be running.
++  if (((CfgGdscr & (1U << 16)) == 0) || ((Bcr & 1U) != 0) || (Running < 3) ||
++      (((MmioRead32 (UKE_GCC_BASE + UKE_GCC_AXI_CFG) |
++         MmioRead32 (UKE_GCC_BASE + UKE_GCC_AXI_AGG)) & (1U << 31)) != 0)) {
+     DEBUG ((DEBUG_WARN, "UKE-GCC: DWC3 not readable yet, window left untouched\n"));
+     return;
+   }

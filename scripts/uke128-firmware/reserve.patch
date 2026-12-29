@@ -1,0 +1,18 @@
+diff --git a/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c
+--- a/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -27,10 +27,10 @@
+   {"qdss_apps_region@82800000", 0x82800000, 0x02000000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"xbl_ramdump_region@84a00000", 0x84A00000, 0x00200000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"dsm_partition_1_region@86b00000", 0x86B00000, 0x03700000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+-  // Stock live-os4.dts marks mpss_region@8bc00000 (205 MiB) status = "disabled" (Wi-Fi-only tablet, no cellular modem).
+-  // Expose the 2 MiB-aligned 204 MiB body (0x8BC00000..0x98800000) as Conv and keep the top 1 MiB guard before q6_mpss_dtb.
+-  {"mpss_region_reclaim@8bc00000", 0x8BC00000, 0x0CC00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+-  {"mpss_region_guard@98800000", 0x98800000, 0x00100000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++  // The saved base trees all mark this entire 205 MiB region no-map.
++  // No live merged DT has verified that the MPSS reservation is disabled.
++  // Do not offer the 204 MiB interior to the allocator during bring-up.
++  {"mpss_region@8bc00000", 0x8BC00000, 0x0CD00000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"q6_mpss_dtb_region@98900000", 0x98900000, 0x00080000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"ipa_fw_region@98980000", 0x98980000, 0x00010000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"ipa_gsi_region@98990000", 0x98990000, 0x0000A000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},

@@ -36,8 +36,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VOLUMES = ROOT / '.cache/firmware/target-volumes'
 OUT = ROOT / 'build/userdata-root'
 MIB = 1024 * 1024
-# LUN 0 GPT entry "userdata", read from the uke tablet: LBAs 0x2d3000..0x3b147fa.
-USERDATA_BYTES = (0x3b147fa - 0x2d3000 + 1) * 4096
+# Legacy two-window image builder; not compatible with the uke macOS 27.3 profile.
+USERDATA_BYTES = (0x1d497fa - 0x2d3000 + 1) * 4096
 WINDOWS = (('OS', '044-76040-038.dmg'), ('SystemOS', '044-76034-038.dmg'))
 CHUNK = 8 * MIB
 
@@ -133,6 +133,10 @@ def main():
     parser.add_argument('--volumes', type=Path, default=VOLUMES, help='directory holding the two dmg members')
     parser.add_argument('--dry-run', action='store_true', help='check sizes and source hashes only')
     args = parser.parse_args()
+    import tomllib
+    board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
+    if board['userdata'].get('objects') or len(board['userdata']['windows']) != 2:
+        parser.error('legacy v1 builder cannot emit App and vroot tables; use UniXNU v2 userdata tooling')
 
     sources = []
     for name, member in WINDOWS:

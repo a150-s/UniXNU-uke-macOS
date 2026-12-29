@@ -1,57 +1,25 @@
-name: build-uke-kernel-linux
+name: build-uke128-kernel-linux
 
-# Build the native 16 KiB macOS 27.3 XNU kernel for Xiaomi Pad 7 (uke) on ubuntu-latest
-# using xnu-linux-toolchain — zero macOS runner queue wait and 10x cheaper CI minutes.
-# Produces the exact same artifact layout as build-kernel-min.yml (kernel.macho, native.macho,
-# kernel.json, kernel.map.json, logs/) so UniXNU-Updater can consume either seamlessly.
-
+# One kernel-only branch. No deploy, Data seed, account helper or signing job.
 on:
+  push:
+    branches: [uke128-linux-16k]
+    paths: ['.github/workflows/build-kernel-linux.yml', 'board.toml']
   workflow_dispatch:
-    inputs:
-      defconfig:
-        description: 'Device defconfig to build'
-        required: true
-        default: 'uke-macos_defconfig'
-        type: choice
-        options:
-          - uke-macos_defconfig
-          - uke_defconfig
-          - uke-nodisplay_defconfig
-      core_repository:
-        description: 'Core UniXNU repository (owner/name)'
-        required: true
-        default: 'TongHuaQWQ/UniXNU'
-      core_ref:
-        description: 'Core UniXNU ref (branch or commit)'
-        required: true
-        default: 'macos'
-      skip_prelink:
-        description: 'Skip kernelcache prelink (boot test only)'
-        required: true
-        default: 'false'
-        type: choice
-        options:
-          - 'false'
-          - 'true'
-      ram_sku:
-        description: 'Target RAM SKU (auto = 8/12 GB universal; 8g = 8 GB; 12g = 12 GB 6 GiB window)'
-        required: true
-        default: 'auto'
-        type: choice
-        options:
-          - auto
-          - 8g
-          - 12g
 
 permissions:
   contents: read
 
+concurrency:
+  group: uke128-linux-16k
+  cancel-in-progress: false
+
 env:
-  UKE_DEFCONFIG: ${{ inputs.defconfig || 'uke-macos_defconfig' }}
-  UKE_CORE_REPO: ${{ inputs.core_repository || 'TongHuaQWQ/UniXNU' }}
-  UKE_CORE_REF: ${{ inputs.core_ref || 'macos' }}
-  UKE_SKIP_PRELINK: ${{ inputs.skip_prelink || 'false' }}
-  UKE_RAM_SKU: ${{ inputs.ram_sku || 'auto' }}
+  UKE_DEFCONFIG: uke-macos_defconfig
+  UKE_CORE_REPO: TongHuaQWQ/UniXNU
+  UKE_CORE_REF: daafee36c6f16d3d0734cf403170e074755ea6cb
+  UKE_SKIP_PRELINK: 'false'
+  UKE_RAM_SKU: 8g
   XNU_LINUX_PREFIX: /home/runner/.local/xnu-linux
 
 jobs:
@@ -70,20 +38,32 @@ jobs:
       - name: Check out device repository
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           path: UniXNU-uke
 
       - name: Check out UniXNU core
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: ${{ env.UKE_CORE_REPO }}
           ref: ${{ env.UKE_CORE_REF }}
           path: UniXNU
 
+      - name: Check uke 128 GB, core compatibility and native 16K contract
+        working-directory: UniXNU-uke
+        run: |
+          set -eu
+          python3 scripts/check-uke128.py
+          python3 scripts/check-patch-copies.py
+          python3 scripts/check-core-contract.py --core ../UniXNU
+          python3 scripts/check-16k-contract.py
+
       - name: Check out xnu-linux-toolchain
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: TongHuaQWQ/xnu-linux-toolchain
-          ref: feat/macos27-arm64e-vtable-and-toolchain-fixes
+          ref: cac804b31641dcdd30f2751133d605ed50ea0718
           path: xnu-linux-toolchain
 
       - name: Check out SM7675 SoC layer (feeds.toml sibling source)
@@ -120,6 +100,12 @@ jobs:
                 f'dram_size={payload["dram_size"]}, excluded_slots={adt["owned_memory_excluded_ranges"]}, '
                 f'kernel_args_bytes={joined_len}')
           PY
+
+      - name: Record input revisions
+        run: |
+          for r in UniXNU-uke UniXNU UniXNU-sm7675-common xnu-linux-toolchain; do
+            echo "$r $(git -C "$r" rev-parse HEAD)"
+          done | tee "$RUNNER_TEMP/uke-revisions.txt"
 
       - name: Install Linux host dependencies
         run: |
@@ -461,38 +447,28 @@ jobs:
           kernel.prelink(ctx)
           PY
 
-      - name: Collect artifacts (always)
-        if: always()
+      - name: Require a complete 16K kernel and native binary
         run: |
-          set -x
-          mkdir -p artifacts/native
-          OUT="${UKE_OUT_DIR:-}"
-          if [ -n "$OUT" ] && [ -f "$OUT/kernel/kernel.macho" ]; then
-            cp "$OUT/kernel/kernel.macho" artifacts/
-            cp "$OUT/kernel/kernel.json" artifacts/ 2>/dev/null || true
-            cp "$OUT/kernel/kernel.map.json" artifacts/ 2>/dev/null || true
-            sha256sum "$OUT/kernel/kernel.macho" | tee artifacts/kernel.macho.sha256
-          fi
+          set -eu
+          OUT="$UKE_OUT_DIR"
           NATIVE="$OUT/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
-          if [ -n "$OUT" ] && [ -f "$NATIVE" ]; then
-            cp "$NATIVE" artifacts/native/native.macho
-            sha256sum "$NATIVE" | tee artifacts/native/native.macho.sha256
-          fi
-          if [ -n "$OUT" ] && [ -d "$OUT/logs" ]; then
-            cp -R "$OUT/logs" artifacts/logs
-          fi
-          ls -lhR artifacts | head -50
+          test -s "$NATIVE"
+          test -s "$OUT/kernel/kernel.macho"
+          test -s "$OUT/kernel/kernel.json"
+          mkdir -p artifacts/native
+          cp "$RUNNER_TEMP/uke-revisions.txt" artifacts/
+          cp "$OUT/kernel/kernel.macho" "$OUT/kernel/kernel.json" artifacts/
+          cp "$NATIVE" artifacts/native/native.macho
+          cd artifacts
+          sha256sum kernel.macho > kernel.macho.sha256
+          (cd native && sha256sum native.macho > native.macho.sha256)
+          sha256sum -c kernel.macho.sha256
+          (cd native && sha256sum -c native.macho.sha256)
 
-      - name: Upload Linux-built kernel artifact
-        if: always()
+      - name: Upload completed kernel only
         uses: actions/upload-artifact@v4
         with:
-          name: uke-kernel-min-linux
+          name: uke128-kernel-16k-linux
           path: artifacts/
-          if-no-files-found: warn
-          retention-days: 14
-
-  apple-auth-store:
-    uses: ./.github/workflows/build-apple-auth-store.yml
-    with:
-      pagesize: '16384'
+          if-no-files-found: error
+          retention-days: 7

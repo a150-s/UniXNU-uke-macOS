@@ -1,4 +1,4 @@
-name: build-uke-uefi-diagnostic-handoff-stages
+name: build-uke-uefi-fix-32mb-alignment
 permissions:
   contents: read
 jobs:
@@ -40,6 +40,24 @@ jobs:
         git submodule update --init --depth 1 drivers/DarwinBoot
         cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
         ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
+    - name: Apply device PR7 32MiB block alignment (16KiB XNU)
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        from pathlib import Path
+        paths=[Path('UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c'),Path('UniXNU/package/DarwinBootPkg/Driver/DarwinBoot.c')]
+        for p in paths:
+            text=p.read_text(encoding='utf-8')
+            old='#define BLOCK_SIZE   SIZE_2MB'
+            new='#define BLOCK_SIZE   SIZE_32MB'
+            assert text.count(old)==1, 'Unexpected pinned DarwinBoot BLOCK_SIZE; stop'
+            p.write_text(text.replace(old,new),encoding='utf-8')
+            assert old not in p.read_text(encoding='utf-8') and p.read_text(encoding='utf-8').count(new)==1
+        assert paths[0].read_bytes()==paths[1].read_bytes()
+        print('Applied device-repository PR #7: 32 MiB block congruence for 16 KiB XNU; both build copies match.')
+        PY
+        git -C UniXNU/drivers/DarwinBoot diff --check
+        grep -n BLOCK_SIZE UniXNU/package/DarwinBootPkg/Driver/DarwinBoot.c
     - name: Add loader-only handoff stage markers (kernel unchanged)
       run: |
         set -euo pipefail
@@ -206,10 +224,12 @@ jobs:
         echo "Additional diagnostic change: accept SCAN_SUSPEND in confirmation; no auto-confirm/reset" >> out-uefi/build-provenance.txt
         git -C UniXNU/drivers/DarwinBoot diff -- DarwinBootPkg/Driver/Entry.S > out-uefi/handoff-stages.diff
         echo "Loader stage markers: green existing, yellow after owned cache clean, cyan after MMU-off before kernel branch; no kernel/payload changes" >> out-uefi/build-provenance.txt
+        git -C UniXNU/drivers/DarwinBoot diff -- DarwinBootPkg/Driver/DarwinBoot.c > out-uefi/alignment-32m.diff
+        echo "Additional fix: device repo PR7 (not UEFI repo PR7), BLOCK_SIZE SIZE_2MB to SIZE_32MB in both DarwinBoot copies" >> out-uefi/build-provenance.txt
     - name: Upload UEFI artifact
       uses: actions/upload-artifact@v4
       with:
-        name: uke-uefi-diagnostic-handoff-stages
+        name: uke-uefi-fix-32mb-alignment
         path: |-
           out-uefi/boot-uke-unified.img
           out-uefi/boot-uke-unified.img.sha256
@@ -218,6 +238,7 @@ jobs:
           out-uefi/build-provenance.txt
           out-uefi/power-confirm.diff
           out-uefi/handoff-stages.diff
+          out-uefi/alignment-32m.diff
         if-no-files-found: error
         retention-days: 14
     - name: Collect UEFI diagnostic symbols
@@ -231,7 +252,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: uke-uefi-handoff-stage-symbols
+        name: uke-uefi-32mb-alignment-symbols
         path: diagnostic-symbols/
         if-no-files-found: warn
         retention-days: 14

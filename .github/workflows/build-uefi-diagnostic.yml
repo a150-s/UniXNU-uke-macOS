@@ -1,4 +1,4 @@
-name: build-uke-uefi-diagnostic-power-confirm
+name: build-uke-uefi-diagnostic-handoff-stages
 permissions:
   contents: read
 jobs:
@@ -40,6 +40,22 @@ jobs:
         git submodule update --init --depth 1 drivers/DarwinBoot
         cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
         ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
+    - name: Add loader-only handoff stage markers (kernel unchanged)
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        from pathlib import Path
+        import hashlib
+        p=Path('UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/Entry.S')
+        original=p.read_text(encoding='utf-8')
+        assert hashlib.sha256(original.encode()).hexdigest()=='44c05d16af1fbe51cfdcf074ff590ec214dbe3e8efdc4b83a9d06f7e49be44bd', 'Unexpected pinned Entry.S'
+        updated="// SPDX-License-Identifier: BSD-2-Clause-Patent\n#include <AsmMacroLib.h>\n\nASM_FUNC(DarwinCurrentEl)\n  mrs x0, CurrentEL\n  ret\n\n// x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer\n// PA (0 for none), x5=its size in bytes. EL1 only.\nASM_FUNC(DarwinEnter)\n  msr daifset, #15\n  // Diagnostic only: preserve framebuffer PA/size in volatile registers.\n  mov x12, x4\n  mov x13, x5\n  // Paint the top 1/16 of the framebuffer green (BGRA 0xFF00FF00)\n  // before cache maintenance, MMU shutdown and the branch to the kernel.\n  cbz x4, 2f\n  lsr x9, x5, #4\n  bic x9, x9, #7\n  mov w10, #0xFF00\n  movk w10, #0xFF00, lsl #16\n  mov x11, x4\n3:\n  stp w10, w10, [x11], #8\n  subs x9, x9, #8\n  b.hi 3b\n  dsb sy\n2:\n  add x5, x2, x3\n  mrs x6, ctr_el0\n  ubfx x6, x6, #16, #4\n  mov x7, #4\n  lsl x6, x7, x6\n  sub x7, x6, #1\n  bic x4, x2, x7\n  dsb sy\n1:\n  dc civac, x4\n  add x4, x4, x6\n  cmp x4, x5\n  b.lo 1b\n  dsb sy\n  ic iallu\n  dsb sy\n  isb\n  // Diagnostic diag_after_cache; no UEFI calls, stack use, or kernel edits.\n  cbz x12, diag_after_cache_done\n  lsr x14, x13, #4\n  bic x14, x14, #7\n  cbz x14, diag_after_cache_done\n  mov x15, #1\n  madd x15, x14, x15, x12\n  movz w16, #0xff00\n  movk w16, #0xffff, lsl #16\ndiag_after_cache_paint:\n  stp w16, w16, [x15], #8\n  subs x14, x14, #8\n  b.hi diag_after_cache_paint\n  dsb sy\n  // Flush the painted band's cache lines before disabling the D-cache.\n  lsr x14, x13, #4\n  bic x14, x14, #7\n  mov x15, #1\n  madd x15, x14, x15, x12\n  add x14, x15, x14\n  mrs x16, ctr_el0\n  ubfx x16, x16, #16, #4\n  mov x17, #4\n  lsl x16, x17, x16\n  sub x17, x16, #1\n  bic x15, x15, x17\ndiag_after_cache_flush:\n  dc cvac, x15\n  add x15, x15, x16\n  cmp x15, x14\n  b.lo diag_after_cache_flush\n  dsb sy\ndiag_after_cache_done:\n  mrs x4, sctlr_el1\n  bic x4, x4, #1\n  bic x4, x4, #4\n  bic x4, x4, #0x1000\n  msr sctlr_el1, x4\n  isb\n  tlbi vmalle1\n  dsb sy\n  isb\n  // Diagnostic diag_before_kernel; no UEFI calls, stack use, or kernel edits.\n  cbz x12, diag_before_kernel_done\n  lsr x14, x13, #4\n  bic x14, x14, #7\n  cbz x14, diag_before_kernel_done\n  mov x15, #2\n  madd x15, x14, x15, x12\n  movz w16, #0xffff\n  movk w16, #0xff00, lsl #16\ndiag_before_kernel_paint:\n  stp w16, w16, [x15], #8\n  subs x14, x14, #8\n  b.hi diag_before_kernel_paint\n  dsb sy\ndiag_before_kernel_done:\n  br x1\n"
+        p.write_text(updated,encoding='utf-8')
+        Path('UniXNU/package/DarwinBootPkg/Driver/Entry.S').write_text(updated,encoding='utf-8')
+        assert Path('UniXNU/package/DarwinBootPkg/Driver/Entry.S').read_bytes()==p.read_bytes()
+        print('Loader-only diagnostic markers applied; kernel/payload are not rebuilt or modified.')
+        PY
+        git -C UniXNU/drivers/DarwinBoot diff --check
     - name: Check out uefi-uke with submodules
       uses: actions/checkout@v4
       with:
@@ -188,10 +204,12 @@ jobs:
         } | tee out-uefi/build-provenance.txt
         git -C UniXNU diff -- package/UniXNUPkg/Library/UniXNULib/Menu.c > out-uefi/power-confirm.diff
         echo "Additional diagnostic change: accept SCAN_SUSPEND in confirmation; no auto-confirm/reset" >> out-uefi/build-provenance.txt
+        git -C UniXNU/drivers/DarwinBoot diff -- DarwinBootPkg/Driver/Entry.S > out-uefi/handoff-stages.diff
+        echo "Loader stage markers: green existing, yellow after owned cache clean, cyan after MMU-off before kernel branch; no kernel/payload changes" >> out-uefi/build-provenance.txt
     - name: Upload UEFI artifact
       uses: actions/upload-artifact@v4
       with:
-        name: uke-uefi-diagnostic-power-confirm
+        name: uke-uefi-diagnostic-handoff-stages
         path: |-
           out-uefi/boot-uke-unified.img
           out-uefi/boot-uke-unified.img.sha256
@@ -199,6 +217,7 @@ jobs:
           out-uefi/diagnostic-source.diff
           out-uefi/build-provenance.txt
           out-uefi/power-confirm.diff
+          out-uefi/handoff-stages.diff
         if-no-files-found: error
         retention-days: 14
     - name: Collect UEFI diagnostic symbols
@@ -212,7 +231,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: uke-uefi-power-confirm-symbols
+        name: uke-uefi-handoff-stage-symbols
         path: diagnostic-symbols/
         if-no-files-found: warn
         retention-days: 14

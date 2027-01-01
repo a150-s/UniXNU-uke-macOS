@@ -1,4 +1,4 @@
-name: build-uke-uefi-diagnostic-pr7
+name: build-uke-uefi-diagnostic-power-confirm
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,21 @@ jobs:
         repository: TongHuaQWQ/UniXNU
         ref: daafee36c6f16d3d0734cf403170e074755ea6cb
         path: UniXNU
+    - name: Fix confirmation power-key support without bypassing confirmation
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        from pathlib import Path
+        p=Path('UniXNU/package/UniXNUPkg/Library/UniXNULib/Menu.c')
+        t=p.read_text(encoding='utf-8')
+        old='    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {'
+        new='    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||\n        (Key.ScanCode == SCAN_SUSPEND)) {'
+        assert t.count(old)==1, 'Unexpected confirmation code; do not patch blindly'
+        p.write_text(t.replace(old,new),encoding='utf-8')
+        print('Confirmation now accepts SCAN_SUSPEND from the power key; all choices and Cancel remain unchanged.')
+        PY
+        git -C UniXNU diff --check
+        git -C UniXNU diff -- package/UniXNUPkg/Library/UniXNULib/Menu.c
     - name: Init DarwinBoot submodule (DarwinBootPkg)
       working-directory: UniXNU
       run: |
@@ -171,16 +186,19 @@ jobs:
           echo "UEFI base: $(git -C uefi-uke rev-parse HEAD)"
           echo "Build: DEBUG, Linux Actions"
         } | tee out-uefi/build-provenance.txt
+        git -C UniXNU diff -- package/UniXNUPkg/Library/UniXNULib/Menu.c > out-uefi/power-confirm.diff
+        echo "Additional diagnostic change: accept SCAN_SUSPEND in confirmation; no auto-confirm/reset" >> out-uefi/build-provenance.txt
     - name: Upload UEFI artifact
       uses: actions/upload-artifact@v4
       with:
-        name: uke-uefi-diagnostic-pr7
+        name: uke-uefi-diagnostic-power-confirm
         path: |-
           out-uefi/boot-uke-unified.img
           out-uefi/boot-uke-unified.img.sha256
           out-uefi/boot-uke-unified.img.sig
           out-uefi/diagnostic-source.diff
           out-uefi/build-provenance.txt
+          out-uefi/power-confirm.diff
         if-no-files-found: error
         retention-days: 14
     - name: Collect UEFI diagnostic symbols
@@ -194,7 +212,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: uke-uefi-diagnostic-symbols
+        name: uke-uefi-power-confirm-symbols
         path: diagnostic-symbols/
         if-no-files-found: warn
         retention-days: 14

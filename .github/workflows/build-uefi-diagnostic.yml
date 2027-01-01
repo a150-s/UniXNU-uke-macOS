@@ -1,0 +1,210 @@
+name: build-uke-uefi-diagnostic-pr7
+permissions:
+  contents: read
+jobs:
+  uefi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - name: Check out device repository (for fallback DTB)
+      uses: actions/checkout@v4
+      with:
+        path: UniXNU-uke
+        repository: TongHuaQWQ/UniXNU-uke-macOS
+        ref: d135a21d8f3aec3923abc99b3ab7bb7185c2b1f8
+    - name: Check out UniXNU core (for UniXNUPkg & DarwinBootPkg)
+      uses: actions/checkout@v4
+      with:
+        repository: TongHuaQWQ/UniXNU
+        ref: daafee36c6f16d3d0734cf403170e074755ea6cb
+        path: UniXNU
+    - name: Init DarwinBoot submodule (DarwinBootPkg)
+      working-directory: UniXNU
+      run: |
+        set -euo pipefail
+        git submodule update --init --depth 1 drivers/DarwinBoot
+        cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
+        ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
+    - name: Check out uefi-uke with submodules
+      uses: actions/checkout@v4
+      with:
+        repository: TongHuaQWQ/uefi-uke
+        ref: 1e5b0005e4ee55e4ebce77548ae5b4d9255a18db
+        submodules: recursive
+        path: uefi-uke
+    - name: Apply reviewed PR7 diagnostic changes on current pinned source
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        from pathlib import Path
+        import hashlib,json
+        root=Path('uefi-uke')
+        dsc=root/'Platforms/Xiaomi/ukePkg/uke.dsc'
+        raw=root/'Platforms/Xiaomi/ukePkg/Include/RAW.inc'
+        t=dsc.read_text(encoding='utf-8')
+        old='  UKE_VENDOR_BUTTONS             = 1'
+        assert t.count(old)==1, 'Unexpected vendor-button configuration'
+        t=t.replace(old,'  UKE_VENDOR_BUTTONS             = 0')
+        anchor='  MemoryMapLib|ukePkg/Library/MemoryMapLib/MemoryMapLib.inf'
+        override='  PlatformPeiLib|SiliciumNullPkg/Library/PlatformPeiLibNull/PlatformPeiLibNull.inf'
+        assert t.count(anchor)==1 and override not in t
+        t=t.replace(anchor,anchor+'\n'+override)
+        dsc.write_text(t,encoding='utf-8')
+        t=raw.read_text(encoding='utf-8')
+        start='  FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {'
+        assert t.count(start)==1
+        a=t.index(start);b=t.index('\n  }',a)+4
+        t=t[:a]+'!if $(UKE_VENDOR_HW) == 1\n'+t[a:b]+'\n!endif'+t[b:]
+        raw.write_text(t,encoding='utf-8')
+        assert 'UKE_BUTTONS_DRIVER             = 1' in dsc.read_text(encoding='utf-8')
+        assert 'UKE_VENDOR_BUTTONS             = 0' in dsc.read_text(encoding='utf-8')
+        print('Applied the 3 source changes from upstream PR #7 to pinned current uke source.')
+        PY
+        git -C uefi-uke diff --check
+        git -C uefi-uke diff --stat
+    - name: Restore cached uke UEFI DXE binaries
+      id: uefi-bins-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: uefi-uke/Binaries/uke
+        key: uke-uefi-binaries-v1-cn
+    - name: Extract uke UEFI DXE binaries from Xiaomi CDN Recovery ROM (on cache miss)
+      if: steps.uefi-bins-cache.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        python3 UniXNU-uke/scripts/extract-uefi-binaries.py --rom cn --out uefi-uke/Binaries/uke
+    - name: Save uke UEFI DXE binaries cache
+      if: steps.uefi-bins-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: uefi-uke/Binaries/uke
+        key: uke-uefi-binaries-v1-cn
+    - name: Install host build dependencies
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq \
+          build-essential clang lld llvm nasm uuid-dev \
+          gcc-aarch64-linux-gnu python3-venv python3-pip \
+          device-tree-compiler android-sdk-libsparse-utils mkbootimg \
+          gettext mono-devel ca-certificates-mono || \
+        sudo apt-get install -y -qq \
+          build-essential clang lld llvm nasm uuid-dev \
+          gcc-aarch64-linux-gnu python3-venv python3-pip \
+          device-tree-compiler gettext mono-devel ca-certificates-mono
+        # Install official nuget.exe wrapper for edk2-pytool stuart_update (Ubuntu 24.04 dropped apt nuget)
+        sudo curl -fsSL https://dist.nuget.org/win-x86-commandline/latest/nuget.exe -o /usr/local/lib/nuget.exe
+        printf '#!/bin/sh\nexec mono /usr/local/lib/nuget.exe "$@"\n' | sudo tee /usr/local/bin/nuget >/dev/null
+        sudo chmod +x /usr/local/bin/nuget
+        nuget help | head -n 3 || true
+        python3 -m venv .venv-edk2
+        .venv-edk2/bin/pip install --quiet --upgrade pip
+        .venv-edk2/bin/pip install --quiet -r uefi-uke/pip-requirements.txt
+        echo "$PWD/.venv-edk2/bin" >> "$GITHUB_PATH"
+    - name: Build uke UEFI (BootShim + SILICIUM_UEFI.fd)
+      working-directory: uefi-uke
+      env:
+        CLANGPDB_AARCH64_PREFIX: aarch64-linux-gnu-
+        UNIXNU_PACKAGE_DIR: ${{ github.workspace }}/UniXNU/package
+        DARWINBOOT_PACKAGE_DIR: ${{ github.workspace }}/UniXNU/drivers/DarwinBoot
+        BUILD_MODE: DEBUG
+      run: |
+        set -euo pipefail
+        ../.venv-edk2/bin/python3 ./build_uefi.py -d uke -r "$BUILD_MODE"
+        ls -lh BootShim/BootShim.bin "Build/ukePkg/${BUILD_MODE}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+    - name: Pack ANDROID! v4 UEFI boot image + SHA-256
+      env:
+        BUILD_MODE: DEBUG
+      run: |
+        set -euo pipefail
+        mkdir -p out-uefi
+        python3 - "$BUILD_MODE" <<'PY'
+        import gzip, hashlib, pathlib, shutil, struct, subprocess, sys
+
+        mode = sys.argv[1]
+        uefi = pathlib.Path('uefi-uke')
+        bs = (uefi / 'BootShim/BootShim.bin').read_bytes()
+        fd = (uefi / f'Build/ukePkg/{mode}_CLANGPDB/FV/SILICIUM_UEFI.fd').read_bytes()
+        payload = gzip.compress(bs + fd, compresslevel=9)
+
+        # Append uke DTB from uefi-uke/Resources/DTBs/uke.dtb
+        dtb = b''
+        for cand in [
+            uefi / 'Resources/DTBs/uke.dtb',
+            uefi / 'Platforms/Xiaomi/ukePkg/DeviceTree/uke.dtb',
+        ]:
+            if cand.is_file():
+                dtb = cand.read_bytes()
+                print(f'Appending DTB: {cand} ({len(dtb)} B)')
+                break
+        assert dtb, 'uke.dtb not found in uefi-uke/Resources/DTBs/uke.dtb'
+
+        # Pack spec-compliant Android boot v4 image (byte-for-byte identical header to mkbootimg v4)
+        kbytes = payload + dtb
+        boot_img = pathlib.Path('out-uefi/boot-uke-unified.img')
+        hdr = bytearray(4096)
+        hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<IIII', hdr, 8, len(kbytes), 0, 0x1E0001AC, 1584)
+        struct.pack_into('<I', hdr, 40, 4)  # header_version = 4
+        pad = (4096 - (len(kbytes) % 4096)) % 4096
+        boot_img.write_bytes(bytes(hdr) + kbytes + bytes(pad))
+
+        raw = boot_img.read_bytes()
+        assert raw[:8] == b'ANDROID!', 'Packed UEFI image missing ANDROID! magic'
+        sha = hashlib.sha256(raw).hexdigest()
+        (pathlib.Path('out-uefi/boot-uke-unified.img.sha256')).write_text(
+            f'{sha}  boot-uke-unified.img\n', encoding='utf-8'
+        )
+        print(f'[OK] Packed {boot_img} ({len(raw):,} B) sha256={sha}')
+        PY
+        ls -lh out-uefi/
+    - name: Record diagnostic provenance (not an OTA release)
+      run: |
+        set -euo pipefail
+        mkdir -p out-uefi
+        git -C uefi-uke diff -- Platforms/Xiaomi/ukePkg/uke.dsc Platforms/Xiaomi/ukePkg/Include/RAW.inc > out-uefi/diagnostic-source.diff
+        {
+          echo "Purpose: local diagnostic candidate, not hardware-qualified or an OTA release"
+          echo "Upstream reference: https://github.com/TongHuaQWQ/uefi-uke/pull/7"
+          echo "Device: $(git -C UniXNU-uke rev-parse HEAD)"
+          echo "Core: $(git -C UniXNU rev-parse HEAD)"
+          echo "UEFI base: $(git -C uefi-uke rev-parse HEAD)"
+          echo "Build: DEBUG, Linux Actions"
+        } | tee out-uefi/build-provenance.txt
+    - name: Upload UEFI artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: uke-uefi-diagnostic-pr7
+        path: |-
+          out-uefi/boot-uke-unified.img
+          out-uefi/boot-uke-unified.img.sha256
+          out-uefi/boot-uke-unified.img.sig
+          out-uefi/diagnostic-source.diff
+          out-uefi/build-provenance.txt
+        if-no-files-found: error
+        retention-days: 14
+    - name: Collect UEFI diagnostic symbols
+      if: always()
+      run: |
+        mkdir -p diagnostic-symbols
+        if [ -d uefi-uke/Build/ukePkg ]; then
+          find uefi-uke/Build/ukePkg -type f \( -name '*.map' -o -name '*.pdb' -o -name '*.dll' -o -name '*.debug' -o -name '*.log' \) -print0 | tar --null -T - -czf diagnostic-symbols/uefi-symbols.tar.gz
+        fi
+    - name: Upload UEFI diagnostic symbols
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: uke-uefi-diagnostic-symbols
+        path: diagnostic-symbols/
+        if-no-files-found: warn
+        retention-days: 14
+    - name: Clean up extracted UEFI binaries
+      if: always()
+      run: rm -rf uefi-uke/Binaries/uke
+'on':
+  workflow_dispatch: {}
+  push:
+    branches:
+    - diagnostic/uke-uefi-20270101
+    paths:
+    - .github/workflows/build-uefi-diagnostic.yml

@@ -1,0 +1,316 @@
+name: build-uke-root-first-install
+
+on:
+  workflow_dispatch:
+    inputs:
+      userdata_bytes:
+        description: 'Measured fastboot userdata bytes for this 128GB tablet'
+        required: true
+        default: '113657229312'
+      data_gib:
+        description: 'Reserved Data capacity; keep 80 for this 128GB tablet'
+        required: true
+        default: '80'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  root-image:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    steps:
+      - name: Check out your device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out the inspected core revision
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: daafee36c6f16d3d0734cf403170e074755ea6cb
+          path: UniXNU
+
+      - name: Check host capacity
+        run: |
+          set -euo pipefail
+          df -h .
+          python3 - <<'PY'
+          import shutil
+          free = shutil.disk_usage('.').free
+          print(f'Free disk: {free / 2**30:.1f} GiB')
+          if free < 60 * 2**30:
+              raise SystemExit('Need at least 60 GiB free for encrypted, plain and assembled images; nothing was flashed.')
+          PY
+
+      - name: Prepare macOS image tools
+        run: |
+          set -euo pipefail
+          brew install openssl@3 ipsw
+          command -v aea
+          command -v hdiutil
+          command -v python3
+
+      - name: Fetch pinned SoC and Apple system components
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu fetch sm7675 -D ../device
+          ./unixnu ipsw fetch OS 'Cryptex1,SystemOS' 'Cryptex1,AppOS' -D ../device
+
+      - name: Assemble and verify root image using existing signed policies
+        env:
+          USERDATA_BYTES: ${{ inputs.userdata_bytes }}
+          DATA_GIB: ${{ inputs.data_gib }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/prepare-uke-root.py" <<'PY'
+          #!/usr/bin/env python3
+          """Assemble SHNGROOT v2 using existing signed policies; no device I/O or signing."""
+          import argparse
+          import hashlib
+          import json
+          from pathlib import Path
+          import platform
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+          import uuid
+          
+          MIB = 1024 ** 2
+          GIB = 1024 ** 3
+          POLICY_STRUCT = '<8s4I2Q16s32s32s32sQ'
+          
+          
+          def sha_file(path):
+              digest = hashlib.sha256()
+              with path.open('rb') as source:
+                  for chunk in iter(lambda: source.read(8 * MIB), b''):
+                      digest.update(chunk)
+              return digest.hexdigest()
+          
+          
+          def der(tag, value):
+              size = len(value)
+              length = bytes([size]) if size < 128 else bytes([128 + (size.bit_length()+7)//8]) + size.to_bytes((size.bit_length()+7)//8, 'big')
+              return bytes([tag]) + length + value
+          
+          
+          def public_spki(anchor):
+              if len(anchor) != 395 or anchor[:8] != b'VROOTKEY' or anchor[392:] != b'\x01\x00\x01':
+                  raise ValueError('Unexpected existing policy public key format')
+              modulus = anchor[8:392]
+              if not modulus[0] & 128:
+                  raise ValueError('Expected RSA3072 policy public key')
+              rsa = der(0x30, der(2, b'\0' + modulus) + der(2, anchor[392:]))
+              return der(0x30, bytes.fromhex('300d06092a864886f70d0101010500') + der(3, b'\0' + rsa))
+          
+          
+          def load_policy(folder, openssl):
+              envelope = (folder / 'manifest.header.bin').read_bytes()
+              anchor = (folder / 'trusted-key.bin').read_bytes()
+              record = json.loads((folder / 'verification.json').read_text())
+              if len(envelope) != 544:
+                  raise ValueError(f'{folder}: expected existing 544-byte signed policy')
+              magic, version, hdr, block, flags, size, count, identity, image_hash, table_hash, key_hash, generation = struct.unpack(POLICY_STRUCT, envelope[:160])
+              if (magic, version, hdr, block, flags) != (b'VROOT01\0', 1, 160, 4096, 0):
+                  raise ValueError(f'{folder}: unsupported signed header')
+              if key_hash != hashlib.sha256(anchor).digest() or count != (size + 4095)//4096:
+                  raise ValueError(f'{folder}: policy key/count mismatch')
+              identity = str(uuid.UUID(bytes=identity)).upper()
+              if size != record['image_bytes'] or image_hash.hex() != record['image_sha256'] or identity != record['volume_uuid']:
+                  raise ValueError(f'{folder}: signed header differs from recorded policy')
+              with tempfile.TemporaryDirectory(prefix='uke-policy-verify-') as temp:
+                  temp = Path(temp)
+                  (temp/'public.der').write_bytes(public_spki(anchor))
+                  (temp/'header').write_bytes(envelope[:160])
+                  (temp/'signature').write_bytes(envelope[160:])
+                  subprocess.run([openssl, 'pkey', '-pubin', '-inform', 'DER', '-in', str(temp/'public.der'), '-out', str(temp/'public.pem')], check=True, capture_output=True)
+                  subprocess.run([openssl, 'dgst', '-sha256', '-verify', str(temp/'public.pem'), '-signature', str(temp/'signature'), str(temp/'header')], check=True, capture_output=True)
+              return dict(size=size, blocks=count, image_sha256=image_hash.hex(), table_sha256=table_hash.hex(),
+                          key_sha256=key_hash.hex(), volume_uuid=identity, generation=generation, signature_verified=True)
+          
+          
+          def emit_window(chunks, target, table, expected):
+              image_hash, table_hash = hashlib.sha256(), hashlib.sha256()
+              total, blocks, pending = 0, 0, b''
+              for chunk in chunks:
+                  if total + len(chunk) > expected['size']:
+                      raise ValueError('Raw image exceeds signed size')
+                  target.write(chunk)
+                  image_hash.update(chunk)
+                  total += len(chunk)
+                  pending += chunk
+                  full = len(pending)//4096*4096
+                  for start in range(0, full, 4096):
+                      digest = hashlib.sha256(pending[start:start+4096]).digest()
+                      table.write(digest)
+                      table_hash.update(digest)
+                      blocks += 1
+                  pending = pending[full:]
+              if pending:
+                  digest = hashlib.sha256(pending).digest()
+                  table.write(digest)
+                  table_hash.update(digest)
+                  blocks += 1
+              actual = dict(size=total, blocks=blocks, image_sha256=image_hash.hexdigest(), table_sha256=table_hash.hexdigest())
+              for key, value in actual.items():
+                  if value != expected[key]:
+                      raise ValueError(f'Raw image does not match existing signed policy: {key}: {value} != {expected[key]}')
+              return actual
+          
+          
+          def root_header(rows, image_bytes):
+              if not 1 <= len(rows) <= 8:
+                  raise ValueError('Invalid root entry count')
+              header = bytearray(4096)
+              struct.pack_into('<8sIIQ', header, 0, b'SHNGROOT', 2, len(rows), image_bytes)
+              for index, row in enumerate(rows):
+                  name = row['name'].encode()
+                  if len(name) > 31:
+                      raise ValueError('Root entry name too long')
+                  struct.pack_into('<32sQQII32s40s', header, 24+128*index, name, row['offset'], row['size'],
+                                   row['block_size'], row['flags'], bytes.fromhex(row['sha256']), bytes(40))
+              header[4064:] = hashlib.sha256(header[:4064]).digest()
+              return header
+          
+          
+          def self_test():
+              import io
+              source = b'A'*4096 + bytes(4096) + b'tail'
+              hashes = b''.join(hashlib.sha256(source[i:i+4096]).digest() for i in range(0, len(source), 4096))
+              expected = dict(size=len(source), blocks=3, image_sha256=hashlib.sha256(source).hexdigest(), table_sha256=hashlib.sha256(hashes).hexdigest())
+              target, table = io.BytesIO(), io.BytesIO()
+              emit_window([source[:7], source[7:5000], source[5000:]], target, table, expected)
+              assert target.getvalue() == source and table.getvalue() == hashes
+              try:
+                  emit_window([b'bad'], io.BytesIO(), io.BytesIO(), expected)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Mismatched image was accepted')
+              h = root_header([dict(name='OS', offset=MIB, size=len(source), block_size=512, flags=1, sha256=expected['image_sha256'])], 2*MIB)
+              assert h[:8] == b'SHNGROOT' and h[4064:] == hashlib.sha256(h[:4064]).digest()
+              assert struct.unpack_from('<IIQ', h, 8) == (2, 1, 2*MIB)
+              print('PASS: synthetic window copying, block hashes, rejection path and SHNGROOT v2 header')
+          
+          
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('--core', type=Path)
+              parser.add_argument('--device', type=Path)
+              parser.add_argument('--output', type=Path)
+              parser.add_argument('--userdata-bytes', type=int, default=113657229312)
+              parser.add_argument('--data-gib', type=int, default=80)
+              parser.add_argument('--openssl', default='openssl')
+              parser.add_argument('--check-policies', action='store_true')
+              parser.add_argument('--self-test', action='store_true')
+              args = parser.parse_args()
+              if args.self_test:
+                  self_test()
+                  return
+              if not args.device:
+                  parser.error('--device is required')
+              device = args.device.resolve()
+              board = tomllib.loads((device/'board.toml').read_text(encoding='utf-8'))
+              if board['ipsw']['build'] != '26C5035r':
+                  raise ValueError('This preparation is pinned to 26C5035r')
+              policies = {}
+              for name in ('OS', 'SystemOS', 'App'):
+                  policies[name] = load_policy(device/'scripts/policies/26C5035r'/name, args.openssl)
+                  print(f'PASS existing signed policy: {name}', flush=True)
+              if len({p['key_sha256'] for p in policies.values()}) != 1:
+                  raise ValueError('Existing policies do not share the same public key')
+              if args.check_policies:
+                  print(json.dumps(policies, indent=2))
+                  return
+              if platform.system() != 'Darwin':
+                  raise RuntimeError('Actual assembly requires macOS system image tools; use the supplied cloud workflow')
+              if not args.core or not args.output:
+                  parser.error('--core and --output required for assembly')
+              core = args.core.resolve()
+              sys.path.insert(0, str(core/'scripts'))
+              from unixnu.ipsw import decrypt_aea
+              from unixnu.userdata import image_size, disk_blocks
+              cache = core/'out/ipsw/26C5035r'
+              args.output.mkdir(parents=True, exist_ok=True)
+              image = args.output/'userdata-root.img'
+              partial = args.output/'userdata-root.img.partial'
+              if image.exists() or partial.exists():
+                  raise FileExistsError('Refusing to overwrite an existing root image')
+              cursor, rows = MIB, []
+              with partial.open('xb') as target:
+                  for name, filename in [('OS','141-22233-021.dmg.aea'), ('SystemOS','141-22145-021.dmg.aea'), ('App','141-22106-021.dmg')]:
+                      source = cache/filename
+                      pin = board['ipsw']['sha256'][filename]
+                      if sha_file(source) != pin:
+                          raise ValueError(f'Input hash mismatch: {filename}')
+                      plain = decrypt_aea(source) if source.suffix == '.aea' else source
+                      size = image_size(plain)
+                      if size != policies[name]['size']:
+                          raise ValueError(f'{name}: raw disk size differs from existing signed policy')
+                      target.seek(cursor)
+                      table_path = args.output/f'{name}.hashes.bin'
+                      with table_path.open('xb') as table:
+                          actual = emit_window(disk_blocks(plain, size), target, table, policies[name])
+                      rows.append(dict(name=name, offset=cursor, size=size, block_size=512, flags=1, sha256=actual['image_sha256']))
+                      cursor += (size+MIB-1)//MIB*MIB
+                      print(f'PASS raw {name}: image and per-block table match the existing signed policy', flush=True)
+                  for name in ('OS', 'SystemOS', 'App'):
+                      path = args.output/f'{name}.hashes.bin'
+                      size = path.stat().st_size
+                      target.seek(cursor)
+                      with path.open('rb') as source:
+                          shutil.copyfileobj(source, target, 8*MIB)
+                      rows.append(dict(name=f'{name}.vroot', offset=cursor, size=size, block_size=4096, flags=3, sha256=sha_file(path)))
+                      cursor += (size+MIB-1)//MIB*MIB
+                  if cursor + args.data_gib*GIB + GIB > args.userdata_bytes:
+                      raise ValueError('Root + Data + 1GiB reserve exceed measured userdata size')
+                  target.truncate(cursor)
+                  header = root_header(rows, cursor)
+                  target.seek(0)
+                  target.write(header)
+              partial.rename(image)
+              digest = sha_file(image)
+              report = dict(build='26C5035r', image_bytes=cursor, image_sha256=digest, userdata_bytes=args.userdata_bytes,
+                            data_gib=args.data_gib, entries=rows, policies=policies, signatures_preserved=True,
+                            private_keys_generated=False, hardware_tested=False, device_written=False,
+                            flash_ready=False, remaining_gate='Need paired first-install vendor_boot and fresh device backups/layout verification')
+              (args.output/'userdata-root.json').write_text(json.dumps(report, indent=2)+'\n')
+              (args.output/'userdata-root.img.sha256').write_text(f'{digest}  userdata-root.img\n')
+              print(f'Root image assembled and verified: {image} ({cursor/GIB:.2f}GiB)', flush=True)
+          
+          
+          if __name__ == '__main__':
+              main()
+          
+          PY
+          sudo "$(command -v python3)" "$RUNNER_TEMP/prepare-uke-root.py" \
+            --core "$GITHUB_WORKSPACE/UniXNU" \
+            --device "$GITHUB_WORKSPACE/device" \
+            --output "$GITHUB_WORKSPACE/root-output" \
+            --userdata-bytes "$USERDATA_BYTES" --data-gib "$DATA_GIB"
+          ls -lh root-output
+          cat root-output/userdata-root.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload root image and verification report (not a full flashing kit)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-userdata-root-80g
+          path: |
+            root-output/userdata-root.img
+            root-output/userdata-root.img.sha256
+            root-output/userdata-root.json
+            root-output/*.hashes.bin
+          compression-level: 6
+          if-no-files-found: error
+          retention-days: 3
